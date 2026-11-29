@@ -86,7 +86,7 @@ python -m ontology_builder apply   onto.db 1 2 3 4 5
 跑测试：
 
 ```bash
-python -m pytest tests/ -q      # 83 passed, 3 skipped（补上 TPC-DS 的 DDL 后 86 passed）
+python -m pytest tests/ -q      # 84 passed, 3 skipped（补上 TPC-DS 的 DDL 后 87 passed）
 ```
 
 跳过的 3 个是 TPC-DS 实测，需要两份**不属于本仓库**的 DDL——TPC 对那份规范保留版权，
@@ -320,6 +320,8 @@ candidate (id, kind, route, evidence_form, payload_json, evidence_json,
 - v0.4.1：TPC-DS 的两份 DDL 移出仓库（版权在 TPC，本仓库是 MIT），加 `bench/fetch_tpcds.py` 从本地 kit 补。当时测试变成 `67 passed, 3 skipped`，补上文件后是 70
 - v0.5.0：免批判据从**三问**改成**白名单**。`impact` 和 `declared` 删掉，换成 `evidence_form` 枚举（`ddl_table` / `ddl_pk` / `ddl_fk` / `data_unique` / `data_containment`）；`EXEMPT_WHITELIST` 三条，每条带一句依据；不在表里一律签；未知形态直接报错，不静默判 sign。`candidate` 表加 `evidence_form` 列（老库自动补列）；CLI 的 `candidate` 子命令改为必填 `--evidence-form`；`target_of` 不再给谓词缺省值。测试 69
 - v0.6.0：`seal` 落地。`propose` 只读预览 / `sign` 人签 / `apply` 免批落地 / `diff` 变更清单，预览和落地共用同一份代码；签字必须带 `by`，只吃 `route=sign` 的候选，免批的走 `apply` 且 `confirmed_by` 留空；补签字也出新版本（`content_hash` 覆盖签字信息）；变更清单把「值改了」和「只是签了字」分开报；语义边这一版没有签字位，`sign` 直接拒。`candidate` 表加 `origin` / `applied_version` / `applied_by`，导出物加 `placed`；`commit` 补上 `kind` / `inputs` 校验。测试 86
+- v0.6.1：`sign` 拒收「谓词名当字段」的候选。`inputs` 这类名字既是字段又是边，只签字段会让同一句话在导出物里有两个值（实测过）。改边走 `foreign_key`，那一侧会查谓词层
+- v0.6.1：`sign` 拒收「谓词名当字段」的候选。`inputs` 这类名字既是字段又是边，只签字段会让同一句话在导出物里有两个值（实测过）。改边走 `foreign_key`，那一侧会查谓词层
 - 形状与判据全部写在 [`SPEC.md`](SPEC.md)，改代码前先改那里
 - 验收不定准确率：**可审**（没做过的人一小时内判完变更清单）+ **可重算**（`propose` 两遍一样、`commit` 重试只出一个版本）+ **口径不漏**（遮掉名字只看字段，能看出它和 `gmv` 不是一回事）
 

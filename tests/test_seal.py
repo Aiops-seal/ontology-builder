@@ -232,6 +232,30 @@ def test_semantic_edge_is_refused(tmp_path):
         seal.sign(conn, [cid], by="aiops")
 
 
+def test_predicate_name_as_field_is_refused(tmp_path):
+    """`inputs` 这类名字既是字段又是边。只签字段、边不动，同一句话就有两个值。"""
+    conn = _db(tmp_path)
+    cid = store.add_candidate(
+        conn,
+        "field",
+        {
+            "object": "metric:same_store_gmv",
+            "field": "inputs",
+            "op": "append",
+            "value": ["metric:order_cnt"],
+        },
+        "human_judgement",
+    )
+    with pytest.raises(seal.SealError, match="是谓词名"):
+        seal.sign(conn, [cid], by="aiops")
+    # 拒了就是拒了，库和候选状态都不许动
+    st = store.load(conn)
+    assert st["objects"][("metric", "same_store_gmv")]["fields"]["inputs"]["value"] == [
+        "metric:gmv"
+    ]
+    assert [c for c in store.candidates(conn) if c["id"] == cid][0]["state"] == "pending"
+
+
 def test_unknown_object_type_is_refused(tmp_path):
     conn = _db(tmp_path)
     cid = store.add_candidate(

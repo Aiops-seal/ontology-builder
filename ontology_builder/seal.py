@@ -149,6 +149,15 @@ def _apply_one(
         oid, fname = p.get("object"), p.get("field")
         if not (oid and fname):
             raise SealError(f"候选 #{cand['id']} 的 payload 缺 object 或 field")
+        if fname in store.SEED_PREDICATES:
+            # `inputs` 这类名字在两个地方各存一份：对象上的字段、edge 表里的边。
+            # 只签字段，边不动，导出物里同一句话就有两个值——所以字段这条路直接封掉，
+            # 要走就走 foreign_key 那条（那边会检查层，语义边本来也签不了）。
+            raise SealError(
+                f"候选 #{cand['id']} 要写 {oid}.{fname}，但 {fname!r} 是谓词名："
+                "它是边上的一句话，不是字段。改边请用 kind=foreign_key / grain，"
+                "不要写成字段——同一句话存两处，签一处另一处不动"
+            )
         value = p.get("value")
         op = p.get("op", "set")
         if op == "append":
