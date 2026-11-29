@@ -54,7 +54,7 @@
 
 ## 现在能跑什么
 
-`probe` 和 `seal` 的写入口（`commit` / `export`）已经落地，`mine` / `gate` / `seal.propose` 还没写。
+`probe`（提候选）和 `seal`（签字 / 免批落地 / 变更清单）已经落地，`mine` / `gate` 还没写。
 
 ```bash
 python -m ontology_builder init      onto.db
@@ -68,12 +68,25 @@ python -m ontology_builder candidate onto.db --kind object --evidence-form ddl_t
 # schema 先按下一节补进来
 python -m ontology_builder probe onto.db \
     --schema fixtures/schema/tpcds.sql --data /tmp/tpcds.db --report /tmp/cands.json
+
+# 人提一条：给指标加一个业务说法
+python -m ontology_builder candidate onto.db --kind field --origin human \
+    --evidence-form human_judgement \
+    --payload '{"object":"metric:same_store_gmv","field":"aliases","op":"append","value":["同店销售额"]}'
+
+# 预览（只读，不写库）→ 签 → 看这一版到底改了什么
+python -m ontology_builder propose onto.db 7
+python -m ontology_builder sign    onto.db 7 --by 你的名字
+python -m ontology_builder diff    onto.db --from 2          # --from 0 = 从空本体算起
+
+# 免批落地：只吃 route=exempt 的候选，没有签字人
+python -m ontology_builder apply   onto.db 1 2 3 4 5
 ```
 
 跑测试：
 
 ```bash
-python -m pytest tests/ -q      # 66 passed, 3 skipped
+python -m pytest tests/ -q      # 83 passed, 3 skipped（补上 TPC-DS 的 DDL 后 86 passed）
 ```
 
 跳过的 3 个是 TPC-DS 实测，需要两份**不属于本仓库**的 DDL——TPC 对那份规范保留版权，
@@ -168,6 +181,73 @@ python -m ontology_builder candidate onto.db --kind foreign_key \
 
 所以每条候选落库时都带 `route`：在白名单里、位置又空，才是 `exempt`，其余一律 `sign`。这不是保守，是查表查出来的结论。
 
+## 签一版是什么样
+
+改本体只有一道门：`sign`（人签）和 `apply`（免批落地）。两者都不直接改行，都走同一份「候选 → 变更」的代码，所以**预览说会改什么，签完就是什么**。
+
+以 `fixtures/ontology.v2.json` 为例（16 个对象，其中 6 个指标只有 `gmv` 有签字）。给 `same_store_gmv` 加一条业务说法：
+
+```
+$ python -m ontology_builder propose onto.db 1
+v1 · 这批 1 条候选，落地后 1 处改动：
+  ~ metric:same_store_gmv.aliases
+      ["同店成交额", "同店增长"]
+   -> ["同店成交额", "同店增长", "同店销售额"]
+
+（只读预览，库没动）
+
+$ python -m ontology_builder sign onto.db 1 --by aiops
+v2 已签 · 1 处改动（1 处改了值）· 签字人 aiops
+
+$ python -m ontology_builder diff onto.db --from 1
+v1 -> v2
+  值改了 1 处
+    metric:same_store_gmv.aliases  ["同店成交额", "同店增长"] -> ["同店成交额", "同店增长", "同店销售额"]（原本没人签）
+```
+
+**签的是一条别名，不是这个指标。** 同一个对象上，`expr` / `scope` / `inputs` 的 `confirmed_by` 还是空的——`sign` 只写它动过的那一行。
+
+**值没变也能是一版。** 把 `same_store_set.definition` 原样签一遍：
+
+```
+$ python -m ontology_builder sign onto.db 2 --by aiops
+v3 已签 · 1 处改动（0 处改了值）· 签字人 aiops
+  = dimension:same_store_set.definition  补签字（aiops）
+
+$ python -m ontology_builder diff onto.db --from 2
+v2 -> v3
+  只是签了字 1 处
+    dimension:same_store_set.definition  aiops
+```
+
+内容一个字节没改，`content_hash` 变了，版本号 +1。**这一版改的不是数，是「这句话有没有人背书」。** 变更清单把「值改了」和「只是签了字」分开报，混成一条就分不清谁改了数、谁认了数。
+
+**免批落地不留签字，但留痕。**
+
+```
+$ python -m ontology_builder apply onto.db $(seq 1 49)   # TPC-DS 空库上的 49 条免批候选
+v1 已落地 · 49 处改动 · 没有签字人（走白名单）
+
+$ python -m ontology_builder diff onto.db --from 0
+v0 -> v1
+  新增对象 25 处
+  新增字段 24 处
+```
+
+25 张表 + 24 个主键，**一条边都没有**——80 条外键全在等签（TPC-DS 的建表语句里没写 `FOREIGN KEY`）。免批能把骨架抄进来，抄不进任何一句关系。
+
+导出物里这两种「空」是分得开的：
+
+```json
+{
+  "type": "table_object", "name": "store",
+  "fields": {"grain": "store_id"},
+  "placed": {"grain": {"candidate": 40, "route": "exempt", "rule": "ddl_pk"}}
+}
+```
+
+`confirmed` 空 + `placed` 有值 = 没人看过、按第 2 条规则抄的；两个都空 = 从没被处理过。
+
 ## 本体长什么样
 
 **十二个类节点 + 一类边 + 两条公理。**
@@ -207,7 +287,8 @@ object    (version_id, id, type, name)
 field     (version_id, object_id, name, value_json,
            confirmed_by, confirmed_at, source_json)
 edge      (version_id, src, predicate, dst)     -- 三要素一起进主键
-candidate (id, kind, route, payload_json, evidence_json, state)   -- route 写库时算
+candidate (id, kind, route, evidence_form, payload_json, evidence_json,
+           state, origin, applied_version, applied_by)   -- route 写库时算
 ```
 
 三条设计决定：
@@ -238,6 +319,7 @@ candidate (id, kind, route, payload_json, evidence_json, state)   -- route 写�
 - v0.4.0：免批判据从「声明式 / 推断式」升级成三问（位置空 + 影响局部 + 声明式），三问在写库时判。新增 `route.py`（判定纯函数 + 落点 + 占用查询）；`probe` 的 `Candidate` 不再带 `route`，改为 `declared` + `impact`；`add_candidates` 返回实际落的 route 列表；修 `--help` 里 `%` 没转义导致 argparse 崩的问题
 - v0.4.1：TPC-DS 的两份 DDL 移出仓库（版权在 TPC，本仓库是 MIT），加 `bench/fetch_tpcds.py` 从本地 kit 补。当时测试变成 `67 passed, 3 skipped`，补上文件后是 70
 - v0.5.0：免批判据从**三问**改成**白名单**。`impact` 和 `declared` 删掉，换成 `evidence_form` 枚举（`ddl_table` / `ddl_pk` / `ddl_fk` / `data_unique` / `data_containment`）；`EXEMPT_WHITELIST` 三条，每条带一句依据；不在表里一律签；未知形态直接报错，不静默判 sign。`candidate` 表加 `evidence_form` 列（老库自动补列）；CLI 的 `candidate` 子命令改为必填 `--evidence-form`；`target_of` 不再给谓词缺省值。测试 69
+- v0.6.0：`seal` 落地。`propose` 只读预览 / `sign` 人签 / `apply` 免批落地 / `diff` 变更清单，预览和落地共用同一份代码；签字必须带 `by`，只吃 `route=sign` 的候选，免批的走 `apply` 且 `confirmed_by` 留空；补签字也出新版本（`content_hash` 覆盖签字信息）；变更清单把「值改了」和「只是签了字」分开报；语义边这一版没有签字位，`sign` 直接拒。`candidate` 表加 `origin` / `applied_version` / `applied_by`，导出物加 `placed`；`commit` 补上 `kind` / `inputs` 校验。测试 86
 - 形状与判据全部写在 [`SPEC.md`](SPEC.md)，改代码前先改那里
 - 验收不定准确率：**可审**（没做过的人一小时内判完变更清单）+ **可重算**（`propose` 两遍一样、`commit` 重试只出一个版本）+ **口径不漏**（遮掉名字只看字段，能看出它和 `gmv` 不是一回事）
 

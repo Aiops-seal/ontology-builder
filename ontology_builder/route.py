@@ -18,9 +18,17 @@ ROUTE_EXEMPT = "exempt"  # 在白名单里 + 位置空 → 跳过人审链，直
 ROUTE_SIGN = "sign"  # 其余，进草稿等人签
 
 # 证据形态。这是生产者的全部发言权，它说不了「我可以免」。
-# `ddl_*` 是照抄建表语句，本体只换个地方存；`data_*` 是从数据里算出来的统计事实。
+# `ddl_*` 是照抄建表语句，本体只换个地方存；`data_*` 是从数据里算出来的统计事实；
+# `human_judgement` 是人说的——三样都不是「可以免」的理由，理由在这张表里。
 EVIDENCE_FORMS = frozenset(
-    {"ddl_table", "ddl_pk", "ddl_fk", "data_unique", "data_containment"}
+    {
+        "ddl_table",
+        "ddl_pk",
+        "ddl_fk",
+        "data_unique",
+        "data_containment",
+        "human_judgement",
+    }
 )
 
 # 免批白名单：(kind, evidence_form) -> 凭什么可以免。
@@ -92,6 +100,12 @@ def target_of(kind: str, payload: dict[str, Any]) -> tuple | None:
         if not table:
             return None
         return ("field", f"table_object:{table}", "grain")
+    if kind == "field":
+        oid = payload.get("object")
+        fname = payload.get("field")
+        if not (oid and fname):
+            return None
+        return ("field", oid, fname)
     if kind == "foreign_key":
         table, ref = payload.get("table"), payload.get("ref_table")
         predicate = payload.get("predicate")

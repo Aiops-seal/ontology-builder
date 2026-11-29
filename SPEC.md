@@ -1,10 +1,12 @@
-# ontology-builder · SPEC v0.3
+# ontology-builder · SPEC v0.4
 
 **一句话**：把「宽表 + 业务术语 + 上一版本体」变成「下一版本体 + 变更清单」。中间每一个判断都留痕、可回退、能被一个没做过这件事的人在一小时内审完。
 
 **它不是一个生成器，是一个合并器。** 名字里的 builder 指「帮人把本体建对」，不指「自动生成」。
 
-> 版本 0.3：谓词拆细、两端类型开始校验（§2.4）；公理的位置定在谓词上，但**公理本身还没实现**（§2.3）。`probe` 在 v0.2 已实现（§4.6 契约、§6.1 验法），`mine` / `gate` / `seal.propose` 仍未写。改之前先改这里。
+> 版本 0.4：`seal` 落地（§4.4）——提案只读、签字是唯一写入口、变更清单可算。**这是本 repo 的核心那一块**：本体靠签字被相信，不靠覆盖率。`probe` 在 v0.2 已实现（§4.6），`mine` / `gate` 仍未写。
+>
+> 版本 0.3：谓词拆细、两端类型开始校验（§2.4）；公理的位置定在谓词上，但**公理本身还没实现**（§2.3）。
 
 ---
 
@@ -182,7 +184,8 @@ field     (version_id, object_id, name, value_json,
 edge      (version_id, src, predicate, dst)       -- 三要素一起进主键
           PRIMARY KEY (version_id, src, predicate, dst)
           FOREIGN KEY (predicate) REFERENCES predicate(name)
-candidate (id, kind, route, payload_json, evidence_json, proposed_at, state)
+candidate (id, kind, route, evidence_form, payload_json, evidence_json,
+           proposed_at, state, origin, applied_version, applied_by)
 ```
 
 `src_types` / `dst_types` 存 json 数组，空数组表示不限类型（当前只有 `based_on` 用）。**它们不是注释**：`commit` 里的 `_validate_edges` 会真的按它们拒边。
@@ -191,9 +194,11 @@ candidate (id, kind, route, payload_json, evidence_json, proposed_at, state)
 
 | 表 | 存什么 | 谁能写 |
 |---|---|---|
-| `object` / `field` / `edge` | **本体**（已确认的那个版本） | 只有 `seal.commit()` |
+| `object` / `field` / `edge` | **本体**（已确认的那个版本） | 只有 `seal.sign()` / `seal.apply()` |
 | `candidate` | 候选，`payload_json` + `evidence_json` | `probe` / `mine` 直接写 |
-| `version` | 版本与生效标记 | 只有 `seal.commit()` |
+| `version` | 版本与生效标记 | 只有 `seal.sign()` / `seal.apply()` |
+
+`candidate.origin` 记提案者（`probe` / `mine` / `human`），只作审计，**不参与 route 判定**——同一个 payload、同一个 `evidence_form`，谁提的都走同一条门。`applied_version` / `applied_by` 在落地时写，所以候选表本身就是审计日志：哪条进了哪一版、是谁放的。
 
 **候选是 json，本体是行。** 候选不需要被确认，所以不必结构化；被采纳的那一刻才拆成行。这一条把「改本体的唯一通道」做成了物理事实：`probe` 和 `mine` 手里没有 `object` 表的写权限。
 
@@ -230,6 +235,14 @@ candidate (id, kind, route, payload_json, evidence_json, proposed_at, state)
 ```
 
 `confirmed` 是按字段给对象的，不是一个布尔值。整条打标会把机器猜的 `bindings` 洗成人签的，比不标记更危险。
+
+**没人签、但按白名单落地的字段，记在 `placed` 里**（同一个对象下）：
+
+```json
+"placed": {"grain": {"candidate": 12, "route": "exempt", "rule": "ddl_pk"}}
+```
+
+`confirmed` 空 + `placed` 有值 = 没人看过，按第 2 条规则抄的；两个都空 = 从没被处理过。**这两种"空"必须分得开**，否则导出物没法回答「这个值凭什么在这儿」。`confirmed` 里有值时不写 `placed`——签过就是签过，白名单那一步已经过去了。
 
 ---
 
@@ -300,14 +313,28 @@ candidate (id, kind, route, payload_json, evidence_json, proposed_at, state)
 
 **`route` 是写库那一刻的属性，不是候选内容的属性。** 同一个候选，第一次提（位置空）能免批；第二次提（那个位置已经签过了）就必须签。所以 `probe` / `mine` 只报 `evidence_form`，`route` 由 `store.add_candidates` 结合当前版本算——**判定在库里，不在算法里**。
 
-### 4.4 seal 拆两个函数
+### 4.4 seal：提案只读，签字是唯一写入口
 
 ```python
-propose(上一版, 候选, 实测值) -> 变更清单 + 冲突判定    # 只读，可反复跑，不落盘
-commit(变更清单, 审批回调)   -> 新版本 + 审计记录        # 唯一写入口，幂等
+propose(候选 ids)      -> 预览状态 + 变更清单 + 冲突   # 只读，可反复跑，不落盘
+sign(ids, by)          -> 新版本 + 变更清单            # 人签。by 必填，没有默认值
+apply(ids, rule)       -> 新版本 + 变更清单            # 免批落地。只吃 route=exempt
+diff(版本 a, 版本 b)    -> 两版之间到底改了什么          # 纯计算，不碰库
 ```
 
-**权威状态只由 `commit` 推进，`propose` 没有写权限。** 这样「没签的改动生效」在类型上不可能，不需要靠流程提醒。
+**预览和落地用同一份代码。** `propose` 把候选应用到内存里的副本上，`sign` 应用到真状态上——所以「预览说的」和「签完的」不可能不一致。这一条是 `propose` 存在的理由：如果预览另写一遍，它迟早会跟落地走岔，而走岔的时候没人知道。
+
+**签字是字段级的。** `confirmed_by` / `confirmed_at` 挂在 `field` 行上，不挂在对象上。签一条别名不等于签了它的口径——`gmv` 的 `aliases` 有人签，`expr` 到今天没人签。
+
+**`sign` 必须带 `by`，且只吃 `route=sign` 的候选。** 免批的候选不走这道门：它们由 `apply` 落地，`confirmed_by` 留空。两道门分开不是洁癖——合起来就意味着「免批的也能被人重签一次」，那这条白名单就没意义了。
+
+**免批落地也留痕**，痕在 `field.source_json`：`{"candidate": 12, "route": "exempt", "rule": "ddl_pk"}`，并且导出成 `placed`（§3）。所以「没人签」这件事在导出物里看得见，不会被读成「签过」。
+
+**内容没变的签字也出新版本。** `content_hash` 覆盖签字信息，所以只签字、不改值的一版，hash 也变、版本号也 +1。这一版的值一个没改，改的是「这句话有没有人背书」。
+
+**签字不改内容，改动才改内容。** 变更清单把这两件事分开报：`fields_changed` 是值变了，`fields_signed` 是值没变但多了一个签字人。混成一条，就分不清「谁改了数」和「谁认了数」。
+
+**边还没有签字位**（§7）。`sign` 遇到非 `structural` 谓词直接报错，不静默写一条没人签的语义边。
 
 ### 4.5 三方对照
 
@@ -321,6 +348,8 @@ commit(变更清单, 审批回调)   -> 新版本 + 审计记录        # 唯一
 | A | B | C | 三方全不同 | 人工裁 |
 
 只有第四行需要人。第三行是纯 json 做不出来的东西——没有「实测」这一方，分不清「有人改了」和「数据变了」，每次重跑都看起来像有人在改。
+
+**这一版只做了前两行的雏形**：`propose` 会说清「这个位置现在是空 / 有值没签 / 有值且已签」，已签的把原签字人和时间一起报出来。第三、四行要「实测」这一方，`probe` 已经能出，但还没接进来。
 
 ### 4.6 probe 的契约
 
@@ -417,7 +446,9 @@ schema.sql   +   data.db   ->   candidate 行（带证据、带 route）
 
 ## 7 没做的
 
-- `mine` / `gate` 的实现；`seal` 只有 `commit` / `export`，缺 `propose` 与三方对照
+- `mine` / `gate` 的实现
+- **边没有签字位**。`edge` 表只有三要素，没有 `confirmed_by`。所以语义边（`inputs` / `restricted_to` / `same_as`）今天要么来自导入、要么签不了——`same_store_gmv -[restricted_to]-> same_store_set` 就是这条边没人签。这是当前最靠前的缺口：字段级的签字能证明「这句话有人认」，边级的还不能
+- **三个人工动作都是同一个账号**。`sign --by` 里写谁就是谁，没有身份校验。所以「提的人」和「签的人」可以是同一个——一个人做项目时这不可避免，但这一版连「发现是同一人」都不做
 - **probe 不做组合键、不做采样、不跨库**（§4.6 末尾三条）
 - **probe 不认列角色**：`ss_quantity` 和 `d_moy` 都是 integer，靠类型分不出谁可加
 - **公理没有实现**。§2.3 只把位置定下来（挂谓词），`axiom` 表和 `gate` 都没写。词表拆细是它的前置条件

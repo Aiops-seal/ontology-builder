@@ -18,7 +18,12 @@ FIXTURE = Path(__file__).resolve().parent.parent / "fixtures" / "ontology.v2.jso
 def _state(objects, edges):
     st = store.empty_state("t")
     for otype, name in objects:
-        st["objects"][(otype, name)] = {"fields": {}}
+        fields = {}
+        if otype == "metric":
+            # 指标必须有 kind 才算一个合法对象——这一版 commit 也开始校验它，
+            # 所以测试里的假本体也得是合法本体，不能靠「没人查」过。
+            fields["kind"] = {"value": "basic", "by": None, "at": None, "source": None}
+        st["objects"][(otype, name)] = {"fields": fields}
     st["edges"] = list(edges)
     return st
 

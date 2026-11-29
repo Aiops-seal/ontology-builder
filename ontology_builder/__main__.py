@@ -4,8 +4,12 @@
     python -m ontology_builder import    onto.db fixtures/ontology.v2.json
     python -m ontology_builder show      onto.db
     python -m ontology_builder export    onto.db out.json [--version 1]
-    python -m ontology_builder candidate onto.db --kind probe --payload '{"a":1}'
-    python -m ontology_builder probe onto.db --schema ddl.sql --data data.db
+    python -m ontology_builder candidate onto.db --kind field --payload '{"a":1}'
+    python -m ontology_builder probe     onto.db --schema ddl.sql --data data.db
+    python -m ontology_builder propose   onto.db 3 4 5
+    python -m ontology_builder sign      onto.db 3 4 5 --by alice
+    python -m ontology_builder apply     onto.db 1 2
+    python -m ontology_builder diff      onto.db --from 1
 """
 
 from __future__ import annotations
@@ -17,7 +21,7 @@ from collections import Counter
 from datetime import datetime
 from pathlib import Path
 
-from . import store
+from . import seal, store
 
 
 def _now() -> str:
@@ -104,9 +108,14 @@ def cmd_candidate(args) -> int:
         evidence=evidence,
         at=_now(),
         route=args.route,
+        origin=args.origin,
     )
     route = conn.execute("SELECT route FROM candidate WHERE id = ?", (cid,)).fetchone()["route"]
-    print(f"候选 #{cid} 已记（kind={args.kind}，route={route}）。它不会进本体，除非走 commit")
+    if route == "exempt":
+        tail = f"按白名单免批，落地用 `apply {cid}`"
+    else:
+        tail = f"要人签，用 `sign {cid} --by 你的名字`"
+    print(f"候选 #{cid} 已记（kind={args.kind}，route={route}）。{tail}")
     return 0
 
 
@@ -170,6 +179,117 @@ def cmd_probe(args) -> int:
     return 0
 
 
+def _brief(value) -> str:
+    text = json.dumps(value, ensure_ascii=False)
+    return text if len(text) <= 72 else text[:69] + "…"
+
+
+def _print_changes(changes) -> None:
+    if not changes:
+        print("  没有改动")
+        return
+    for c in changes:
+        if c.action == "add_object":
+            print(f"  + 对象 {c.object_id}")
+        elif c.action == "add_edge":
+            print(f"  + 边  {c.object_id} -[{c.field}]-> {c.after}")
+        elif c.before == c.after:
+            who = f"补签字（{c.by}）" if c.by else "落地位，值没变"
+            print(f"  = {c.object_id}.{c.field}  {who}")
+        else:
+            before = "（原本没有）" if c.before is None else _brief(c.before)
+            print(f"  ~ {c.object_id}.{c.field}")
+            print(f"      {before}")
+            print(f"   -> {_brief(c.after)}")
+
+
+def cmd_propose(args) -> int:
+    conn = _open(args)
+    plan = seal.propose(conn, args.ids)
+    head = f"v{plan.version_id}" if plan.version_id is not None else "空库"
+    print(f"{head} · 这批 {len(plan.ids)} 条候选，落地后 {len(plan.changes)} 处改动：")
+    _print_changes(plan.changes)
+    for c in plan.overwrites():
+        print(f"  ! {c.object_id}.{c.field} 会覆盖 {c.overwritten_by} 签过的值")
+    print("\n（只读预览，库没动）")
+    return 0
+
+
+def cmd_sign(args) -> int:
+    conn = _open(args)
+    vid, created, changes = seal.sign(
+        conn, args.ids, by=args.by, at=_now(), note=args.note
+    )
+    if created:
+        changed = sum(1 for c in changes if c.before != c.after)
+        print(f"v{vid} 已签 · {len(changes)} 处改动（{changed} 处改了值）· 签字人 {args.by}")
+        _print_changes(changes)
+        print(f"\n导出：python -m ontology_builder export {args.db} out.json")
+    else:
+        print(f"内容与当前 v{vid} 相同，没有产生新版本（候选已标为落地）")
+    return 0
+
+
+def cmd_apply(args) -> int:
+    conn = _open(args)
+    vid, created, changes = seal.apply(conn, args.ids, at=_now(), note=args.note)
+    if created:
+        print(f"v{vid} 已落地 · {len(changes)} 处改动 · 没有签字人（走白名单）")
+        _print_changes(changes)
+    else:
+        print(f"内容与当前 v{vid} 相同，没有产生新版本")
+    return 0
+
+
+def cmd_diff(args) -> int:
+    conn = _open(args)
+    a_id = args.from_version
+    b_id = args.to_version if args.to_version is not None else store.current_version(conn)
+    if a_id is None or b_id is None:
+        print("错误：diff 需要两个版本（--from，--to 缺省为当前）", file=sys.stderr)
+        return 2
+    # v0 = 空本体。一切都从它长出来，所以「第一版加了什么」也得能看。
+    a = store.empty_state() if a_id == 0 else store.load(conn, a_id)
+    b = store.load(conn, b_id)
+    if a is None:
+        print(f"错误：版本 {a_id} 不存在", file=sys.stderr)
+        return 2
+    d = seal.diff(a, b)
+    print(f"v{a_id} -> v{b_id}")
+    if seal.is_empty(d):
+        print("  两版内容与签字完全相同")
+        return 0
+
+    def dump(key: str, title: str, fmt) -> None:
+        rows = d[key]
+        if rows:
+            print(f"  {title} {len(rows)} 处")
+            for r in rows:
+                print("    " + fmt(r))
+
+    dump("objects_added", "新增对象", lambda r: r["object"])
+    dump("objects_removed", "删除对象", lambda r: r["object"])
+    dump("fields_added", "新增字段", lambda r: f"{r['object']}.{r['field']} = {_brief(r['after'])}")
+    dump("fields_removed", "删除字段", lambda r: f"{r['object']}.{r['field']}（原 {_brief(r['before'])}）")
+    dump(
+        "fields_changed",
+        "值改了",
+        lambda r: (
+            f"{r['object']}.{r['field']}  {_brief(r['before'])} -> {_brief(r['after'])}"
+            + (f"（原签 {r['was_signed_by']}）" if r["was_signed_by"] else "（原本没人签）")
+        ),
+    )
+    dump(
+        "fields_signed",
+        "只是签了字",
+        lambda r: f"{r['object']}.{r['field']}  {r['by']}"
+        + (f"（接替 {r['was']}）" if r["was"] else ""),
+    )
+    dump("edges_added", "新增边", lambda r: f"{r['src']} -[{r['predicate']}]-> {r['dst']}")
+    dump("edges_removed", "删除边", lambda r: f"{r['src']} -[{r['predicate']}]-> {r['dst']}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="ontology-builder", description=__doc__)
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -195,12 +315,14 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp = sub.add_parser("candidate", help="记一条候选（写不进本体）")
     sp.add_argument("db")
-    sp.add_argument("--kind", required=True, help="object / grain / foreign_key")
+    sp.add_argument(
+        "--kind", required=True, help="object / field / grain / foreign_key"
+    )
     sp.add_argument("--payload", required=True, help="候选内容的 json")
     sp.add_argument(
         "--evidence-form",
         required=True,
-        help="证据形态：ddl_table / ddl_pk / ddl_fk / data_unique / data_containment",
+        help="证据形态：ddl_table / ddl_pk / ddl_fk / data_unique / data_containment / human_judgement",
     )
     sp.add_argument("--evidence", default=None, help="证据内容 json（给人看的，不决定 route）")
     sp.add_argument(
@@ -209,7 +331,39 @@ def build_parser() -> argparse.ArgumentParser:
         choices=("exempt", "sign"),
         help="不传就按 §4.3 白名单自动判（要查库）",
     )
+    sp.add_argument(
+        "--origin",
+        default="human",
+        choices=("probe", "mine", "human"),
+        help="谁提的。只进审计，不参与判定",
+    )
     sp.set_defaults(func=cmd_candidate)
+
+    sp = sub.add_parser("propose", help="只读预览：这批候选落地会改什么")
+    sp.add_argument("db")
+    sp.add_argument("ids", type=int, nargs="+")
+    sp.set_defaults(func=cmd_propose)
+
+    sp = sub.add_parser("sign", help="人签一版本体（只吃 route=sign 的候选）")
+    sp.add_argument("db")
+    sp.add_argument("ids", type=int, nargs="+")
+    sp.add_argument("--by", required=True, help="签字人。没有默认值")
+    sp.add_argument("--note", default="")
+    sp.set_defaults(func=cmd_sign)
+
+    sp = sub.add_parser("apply", help="免批落地（只吃 route=exempt 的候选，无签字人）")
+    sp.add_argument("db")
+    sp.add_argument("ids", type=int, nargs="+")
+    sp.add_argument("--note", default="")
+    sp.set_defaults(func=cmd_apply)
+
+    sp = sub.add_parser("diff", help="两个版本之间到底改了什么")
+    sp.add_argument("db")
+    sp.add_argument(
+        "--from", dest="from_version", type=int, required=True, help="起始版本；0 = 空本体"
+    )
+    sp.add_argument("--to", dest="to_version", type=int, default=None, help="缺省为当前版本")
+    sp.set_defaults(func=cmd_diff)
 
     sp = sub.add_parser("probe", help="schema + 数据 → 表/列/外键/grain 候选（只写 candidate 表）")
     sp.add_argument("db")

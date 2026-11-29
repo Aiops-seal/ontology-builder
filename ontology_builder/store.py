@@ -86,6 +86,18 @@ SEED_PREDICATES: dict[str, dict[str, Any]] = {
 METRIC_KINDS = ("basic", "derived")
 DIMENSION_KINDS = ("basic", "derived")
 
+# 对象类型是受控词表，跟谓词一样：写错一个字母不是「新类型」，是拼错了。
+# 不校验的话，`metirc:gmv` 会安安静静变成一个没人读得懂的新节点。
+OBJECT_TYPES = (
+    "table_object",
+    "business_object",
+    "metric",
+    "dimension",
+    "term",
+    "event",
+    "decision",
+)
+
 _DDL = """
 PRAGMA foreign_keys = ON;
 
@@ -137,16 +149,19 @@ CREATE TABLE IF NOT EXISTS edge (
     FOREIGN KEY (predicate) REFERENCES predicate(name)
 );
 
--- 候选：probe / mine 直接写这张表，写不进 object / field / edge。
+-- 候选：probe / mine / 人手提的，都写这张表，写不进 object / field / edge。
 CREATE TABLE IF NOT EXISTS candidate (
     id           INTEGER PRIMARY KEY,
-    kind         TEXT NOT NULL,        -- object / grain / foreign_key
+    kind         TEXT NOT NULL,        -- object / field / grain / foreign_key
     route        TEXT NOT NULL DEFAULT 'sign',  -- exempt / sign，见 SPEC §4.3
-    evidence_form TEXT NOT NULL DEFAULT '',     -- ddl_* / data_*，决定能不能免
+    evidence_form TEXT NOT NULL DEFAULT '',     -- ddl_* / data_* / human_*，决定能不能免
     payload_json TEXT NOT NULL,
     evidence_json TEXT,
     proposed_at  TEXT NOT NULL,
-    state        TEXT NOT NULL DEFAULT 'pending'
+    state        TEXT NOT NULL DEFAULT 'pending',  -- pending / applied
+    origin       TEXT NOT NULL DEFAULT 'human',    -- probe / mine / human，只作审计
+    applied_version INTEGER,                       -- 落在哪一版
+    applied_by   TEXT                              -- 谁放的；免批落地这一列留空
 );
 """
 
@@ -177,10 +192,15 @@ def init(conn: sqlite3.Connection) -> list[str]:
     # 少了这一句，拿旧库跑 probe 会在 INSERT 时报「no column named route」——
     # 报错还算好的，最怕的是有人把 route 塞进 payload 绕过它。
     cols = {r["name"] for r in conn.execute("PRAGMA table_info(candidate)")}
-    if "route" not in cols:
-        conn.execute("ALTER TABLE candidate ADD COLUMN route TEXT NOT NULL DEFAULT 'sign'")
-    if "evidence_form" not in cols:
-        conn.execute("ALTER TABLE candidate ADD COLUMN evidence_form TEXT NOT NULL DEFAULT ''")
+    for col, decl in (
+        ("route", "TEXT NOT NULL DEFAULT 'sign'"),
+        ("evidence_form", "TEXT NOT NULL DEFAULT ''"),
+        ("origin", "TEXT NOT NULL DEFAULT 'human'"),
+        ("applied_version", "INTEGER"),
+        ("applied_by", "TEXT"),
+    ):
+        if col not in cols:
+            conn.execute(f"ALTER TABLE candidate ADD COLUMN {col} {decl}")
     pcols = {r["name"] for r in conn.execute("PRAGMA table_info(predicate)")}
     for col, decl in (
         ("layer", "TEXT NOT NULL DEFAULT 'semantic'"),
@@ -260,6 +280,20 @@ def state_from_dict(raw: dict[str, Any]) -> dict[str, Any]:
                 "at": mark.get("at"),
                 "source": mark.get("source"),
             }
+        # placed = 没人签、但按白名单落地的字段。跟「从没被处理过」必须分得开，
+        # 所以它不塞进 confirmed（那样会被读成签过），单独一栏，导回时恢复 source。
+        for fname, src in (item.get("placed") or {}).items():
+            if fname not in fields:
+                raise StoreError(
+                    f"{item['type']}:{item['name']} 的 placed 里有 {fname!r}，"
+                    "但 fields 里没有这个字段——说的是一个不存在的位置"
+                )
+            if fields[fname]["by"] is not None:
+                raise StoreError(
+                    f"{item['type']}:{item['name']}.{fname} 同时出现在 confirmed 和 placed 里。"
+                    "签过就是签过，白名单那一步已经过去了"
+                )
+            fields[fname]["source"] = src
         state["objects"][key] = {"fields": fields}
 
     for e in raw.get("edges", []):
@@ -382,6 +416,13 @@ def state_to_dict(state: dict[str, Any]) -> dict[str, Any]:
         item: dict[str, Any] = {"type": otype, "name": name, "fields": plain}
         if confirmed:
             item["confirmed"] = confirmed
+        placed = {
+            k: fields[k]["source"]
+            for k in sorted(fields)
+            if fields[k]["by"] is None and fields[k].get("source")
+        }
+        if placed:
+            item["placed"] = placed
         objects.append(item)
 
     return {
@@ -494,6 +535,12 @@ def commit(
     """
     # 校验必须在任何写入之前。放进事务中间，校验失败时 version 行已经躺在那儿了，
     # 调用方一 commit 就落下一个没有边的版本。
+    #
+    # 这里也要跑 kind / inputs 校验，不能只在 `state_from_dict` 里跑：seal 是直接构造
+    # state 的，不经过导入。只在导入时校验，等于「人手签的改动不受约束」——那正是
+    # 最该被约束的那部分。
+    _validate_kinds(state)
+    _validate_derived(state)
     _validate_edges(conn, state)
 
     digest = state_hash(state)
@@ -568,6 +615,7 @@ def add_candidate(
     evidence: dict[str, Any] | None = None,
     at: str = "",
     route: str | None = None,
+    origin: str = "human",
 ) -> int:
     """手写一条候选。
 
@@ -577,6 +625,9 @@ def add_candidate(
 
     `evidence_form` 必填：手写候选也得说清证据是什么形态。说不清就该去签，不是
     免批——这个参数没有默认值，就是不让它默认成「能免」。
+
+    `origin` 只进审计，**不参与判定**。人提的和机器提的走同一条门：同 payload、
+    同形态，route 一定相同。否则「谁提的」就成了绕过白名单的第二个入口。
     """
     if route is None:
         route = route_for(
@@ -587,8 +638,8 @@ def add_candidate(
             f"route 只能是 exempt / sign，实际是 {route!r}。谁来签是候选的一部分，不能猜"
         )
     cur = conn.execute(
-        "INSERT INTO candidate (kind, route, evidence_form, payload_json, evidence_json, proposed_at) "
-        "VALUES (?, ?, ?, ?, ?, ?)",
+        "INSERT INTO candidate (kind, route, evidence_form, payload_json, evidence_json, proposed_at, origin) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?)",
         (
             kind,
             route,
@@ -596,13 +647,14 @@ def add_candidate(
             json.dumps(payload, ensure_ascii=False, sort_keys=True),
             json.dumps(evidence, ensure_ascii=False, sort_keys=True) if evidence else None,
             at,
+            origin,
         ),
     )
     conn.commit()
     return int(cur.lastrowid)
 
 
-def add_candidates(conn: sqlite3.Connection, cands, at: str = "") -> list[str]:
+def add_candidates(conn: sqlite3.Connection, cands, at: str = "", origin: str = "probe") -> list[str]:
     """一批候选。probe 的输出走这里——一条一条 add 会让「全进全不进」变成半截状态。
 
     `route` 在这一刻算，不在生产者里算：位置要查当前版本有没有已确认的值。
@@ -621,33 +673,77 @@ def add_candidates(conn: sqlite3.Connection, cands, at: str = "") -> list[str]:
                 json.dumps(c.payload, ensure_ascii=False, sort_keys=True),
                 json.dumps(c.evidence, ensure_ascii=False, sort_keys=True),
                 at,
+                origin,
             )
         )
     conn.executemany(
-        "INSERT INTO candidate (kind, route, evidence_form, payload_json, evidence_json, proposed_at) "
-        "VALUES (?, ?, ?, ?, ?, ?)",
+        "INSERT INTO candidate (kind, route, evidence_form, payload_json, evidence_json, proposed_at, origin) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?)",
         rows,
     )
     conn.commit()
     return [r[1] for r in rows]
 
 
+_CAND_COLS = (
+    "id, kind, route, evidence_form, payload_json, evidence_json, "
+    "proposed_at, state, origin, applied_version, applied_by"
+)
+
+
+def _row_to_candidate(r: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "id": r["id"],
+        "kind": r["kind"],
+        "route": r["route"],
+        "evidence_form": r["evidence_form"],
+        "payload": json.loads(r["payload_json"]),
+        "evidence": json.loads(r["evidence_json"]) if r["evidence_json"] else None,
+        "proposed_at": r["proposed_at"],
+        "state": r["state"],
+        "origin": r["origin"],
+        "applied_version": r["applied_version"],
+        "applied_by": r["applied_by"],
+    }
+
+
 def candidates(conn: sqlite3.Connection, kind: str | None = None) -> list[dict[str, Any]]:
-    sql = "SELECT id, kind, route, evidence_form, payload_json, evidence_json, proposed_at, state FROM candidate"
+    sql = f"SELECT {_CAND_COLS} FROM candidate"
     args: tuple = ()
     if kind:
         sql += " WHERE kind = ?"
         args = (kind,)
-    return [
-        {
-            "id": r["id"],
-            "kind": r["kind"],
-            "route": r["route"],
-            "evidence_form": r["evidence_form"],
-            "payload": json.loads(r["payload_json"]),
-            "evidence": json.loads(r["evidence_json"]) if r["evidence_json"] else None,
-            "proposed_at": r["proposed_at"],
-            "state": r["state"],
-        }
-        for r in conn.execute(sql + " ORDER BY id", args)
-    ]
+    return [_row_to_candidate(r) for r in conn.execute(sql + " ORDER BY id", args)]
+
+
+def candidates_by_ids(conn: sqlite3.Connection, ids: list[int]) -> list[dict[str, Any]]:
+    """按 id 取候选，**保持传入顺序**。缺 id 直接报错，不跳过。
+
+    跳过是那种最坏的静默：少签了一条，输出看起来跟签全了没区别。
+    """
+    if not ids:
+        return []
+    marks = ",".join("?" * len(ids))
+    rows = {
+        r["id"]: _row_to_candidate(r)
+        for r in conn.execute(f"SELECT {_CAND_COLS} FROM candidate WHERE id IN ({marks})", ids)
+    }
+    missing = [i for i in ids if i not in rows]
+    if missing:
+        raise StoreError(f"候选 {missing} 不存在")
+    return [rows[i] for i in ids]
+
+
+def mark_applied(
+    conn: sqlite3.Connection, ids: list[int], version_id: int, by: str | None
+) -> None:
+    """把候选标成已落地。`by=None` = 走白名单进来的，没有人签。
+
+    **候选行不删、不覆盖。** 它同时是审计日志：哪条候选、什么证据、落在哪一版、
+    谁放的。删了之后「这条边是谁加的」就只剩口头记忆。
+    """
+    conn.executemany(
+        "UPDATE candidate SET state = 'applied', applied_version = ?, applied_by = ? WHERE id = ?",
+        [(version_id, by, i) for i in ids],
+    )
+    conn.commit()
