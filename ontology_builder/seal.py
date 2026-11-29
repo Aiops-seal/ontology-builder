@@ -155,7 +155,7 @@ def _apply_one(
             # 要走就走 foreign_key 那条（那边会检查层，语义边本来也签不了）。
             raise SealError(
                 f"候选 #{cand['id']} 要写 {oid}.{fname}，但 {fname!r} 是谓词名："
-                "它是边上的一句话，不是字段。改边请用 kind=foreign_key / grain，"
+                "它是边上的一句话，不是字段。改边请用 kind=foreign_key，"
                 "不要写成字段——同一句话存两处，签一处另一处不动"
             )
         value = p.get("value")

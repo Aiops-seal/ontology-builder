@@ -85,7 +85,7 @@ def cmd_show(args) -> int:
         for (s, p, d) in state["edges"]:
             print(f"  {s} -[{p}]-> {d}")
     n_cand = conn.execute("SELECT count(*) AS c FROM candidate").fetchone()["c"]
-    print(f"\n候选表 {n_cand} 条（候选进不了本体，只有 commit 能写）")
+    print(f"\n候选表 {n_cand} 条（候选进不了本体，只有 sign / apply 能写）")
     return 0
 
 
@@ -175,7 +175,7 @@ def cmd_probe(args) -> int:
             encoding="utf-8",
         )
         print(f"\n候选明细已写到 {args.report}")
-    print("\n候选都在 candidate 表，本体没动——改本体只能走 commit。")
+    print("\n候选都在 candidate 表，本体没动——改本体只能走 sign / apply。")
     return 0
 
 
