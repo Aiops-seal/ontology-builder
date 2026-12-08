@@ -83,6 +83,23 @@ python -m ontology_builder diff    onto.db --from 2          # --from 0 = 从空
 python -m ontology_builder apply   onto.db 1 2 3 4 5
 ```
 
+### 本体指向的那几张表
+
+`fixtures/retail.sql` 是这张本体对应的库，造数脚本是确定的（同 seed 逐位相同）：
+
+```bash
+python -m bench.retail /tmp/retail.db
+```
+
+215 家店 / 13102 单 / GMV 5,802,151.88。三个坑是故意埋的，`tests/test_retail.py` 盯着：
+
+- `channel` 里有 `'APP'` 脏值（本体声明的取值只有 app / miniapp / h5）
+- 预聚合表 `ads_store_gmv_1d` 不含前置仓、含运费，比明细少 **5.3%**——选错表就是这个量级的错
+- 「同店」没有列，只能从 `dim_store` 的三个条件推；真同店只有全量的 **60.6%**，而本体里 `same_store_gmv` 的 `expr` 只有 `"gmv"` 一个词
+
+**它不能当答案键。** 造数据的人知道答案，所以它不参与任何「推断得准不准」的评估；
+它只干两件事：核本体写的列在不在、跑一句 SQL 看两条数一不一样。
+
 跑测试：
 
 ```bash
